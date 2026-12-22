@@ -1,0 +1,7 @@
+[
+  { "ParameterKey": "Environment", "ParameterValue": "staging" },
+  { "ParameterKey": "SesSenderEmail", "ParameterValue": "noreply@bloodbridge.example.org" },
+  { "ParameterKey": "BudgetAlertEmail", "ParameterValue": "alerts@bloodbridge.example.org" },
+  { "ParameterKey": "MonthlyBudgetLimitUsd", "ParameterValue": "15" },
+  { "ParameterKey": "CorsOrigins", "ParameterValue": "http://localhost:5173,http://127.0.0.1:5173" }
+]

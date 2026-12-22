@@ -1,0 +1,71 @@
+name: Deploy Production
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  ENVIRONMENT: production
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r backend/requirements-dev.txt
+      - working-directory: backend
+        run: ruff check app tests && pytest -q
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - working-directory: frontend
+        run: npm install && npm run build
+
+  deploy-production:
+    needs: verify
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN_PRODUCTION }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/setup-sam@v2
+
+      - name: Deploy production SAM stack
+        run: |
+          sam build --template-file infrastructure/template.yaml
+          sam deploy \
+            --stack-name bloodbridge-production \
+            --region ${{ env.AWS_REGION }} \
+            --capabilities CAPABILITY_IAM \
+            --resolve-s3 \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides Environment=production
+
+      - name: Publish frontend assets to S3 + CloudFront
+        run: |
+          API_URL=$(aws cloudformation describe-stacks --stack-name bloodbridge-production --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          BUCKET=$(aws cloudformation describe-stacks --stack-name bloodbridge-production --query "Stacks[0].Outputs[?OutputKey=='FrontendBucketName'].OutputValue" --output text)
+          DIST_ID=$(aws cloudformation describe-stacks --stack-name bloodbridge-production --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDistributionId'].OutputValue" --output text)
+          POOL_ID=$(aws cloudformation describe-stacks --stack-name bloodbridge-production --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
+          CLIENT_ID=$(aws cloudformation describe-stacks --stack-name bloodbridge-production --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text)
+          cd frontend
+          npm install
+          VITE_API_BASE_URL="$API_URL" VITE_AUTH_MODE="cognito" VITE_COGNITO_REGION="${{ env.AWS_REGION }}" VITE_COGNITO_USER_POOL_ID="$POOL_ID" VITE_COGNITO_CLIENT_ID="$CLIENT_ID" npm run build
+          aws s3 sync dist/ "s3://$BUCKET/" --delete
+          aws cloudfront create-invalidation --distribution-id "$DIST_ID" --paths "/*"

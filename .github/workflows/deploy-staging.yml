@@ -1,0 +1,92 @@
+name: Deploy Staging
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  id-token: write # Required for GitHub OIDC short-lived AWS credentials
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  ENVIRONMENT: staging
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements-dev.txt
+
+      - name: Lint backend (Ruff)
+        working-directory: backend
+        run: ruff check app tests
+
+      - name: Run backend test suite (Pytest + Moto)
+        working-directory: backend
+        run: pytest -q
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package.json
+
+      - name: Type-check & build frontend
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build
+
+  deploy-staging:
+    needs: test-and-lint
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN_STAGING }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up SAM CLI
+        uses: aws-actions/setup-sam@v2
+
+      - name: Build & deploy SAM stack
+        run: |
+          sam build --template-file infrastructure/template.yaml
+          sam deploy \
+            --stack-name bloodbridge-staging \
+            --region ${{ env.AWS_REGION }} \
+            --capabilities CAPABILITY_IAM \
+            --resolve-s3 \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides Environment=staging
+
+      - name: Build & sync frontend to S3 + CloudFront
+        run: |
+          API_URL=$(aws cloudformation describe-stacks --stack-name bloodbridge-staging --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          BUCKET=$(aws cloudformation describe-stacks --stack-name bloodbridge-staging --query "Stacks[0].Outputs[?OutputKey=='FrontendBucketName'].OutputValue" --output text)
+          DIST_ID=$(aws cloudformation describe-stacks --stack-name bloodbridge-staging --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDistributionId'].OutputValue" --output text)
+          POOL_ID=$(aws cloudformation describe-stacks --stack-name bloodbridge-staging --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
+          CLIENT_ID=$(aws cloudformation describe-stacks --stack-name bloodbridge-staging --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text)
+          cd frontend
+          npm install
+          VITE_API_BASE_URL="$API_URL" VITE_AUTH_MODE="cognito" VITE_COGNITO_REGION="${{ env.AWS_REGION }}" VITE_COGNITO_USER_POOL_ID="$POOL_ID" VITE_COGNITO_CLIENT_ID="$CLIENT_ID" npm run build
+          aws s3 sync dist/ "s3://$BUCKET/" --delete
+          aws cloudfront create-invalidation --distribution-id "$DIST_ID" --paths "/*"
